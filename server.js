@@ -575,8 +575,16 @@ const rowInfo = new finder.BoundedCache(20000, 24 * 60 * 60 * 1000);
 // Rozbor releasu: zdroj (bluray/webdl/web/dvd…), rodina zdroje (bluray/web/dvd), rozlišení, skupina, kodek
 // → později jde párovat přesný rip (🎯) i jen typ zdroje (⭐)
 function withRipTags(info) {
-  const t = match.extractTags(info.release || '');
-  return { ...info, source: t.source, family: t.family, resolution: t.resolution, group: t.group, codec: t.codec };
+  const versions = match.splitReleases(info.release || '').map(v => {
+    const t = match.extractTags(v);
+    return { release: v, source: t.source, family: t.family, resolution: t.resolution, group: t.group, codec: t.codec };
+  });
+  // hlavní údaje z první verze, která něco říká; všechny verze v seznamu (když je jich víc)
+  const t = versions.find(v => v.family || v.group || v.resolution) || versions[0] || {};
+  const out = { ...info, source: t.source, family: t.family, resolution: t.resolution, group: t.group, codec: t.codec };
+  if (versions.length > 1) out.versions = versions;
+  else delete out.versions;
+  return out;
 }
 
 async function gatherSubInfo(config, subId, cacheId, ep) {
