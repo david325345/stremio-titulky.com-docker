@@ -975,6 +975,55 @@ app.get('/:config/admin/clients', (req, res) => {
   res.json({ clients: listSeen() });
 });
 
+// ── API pro jiné addony: značky titulků z cache ke streamům ──────
+// POST /api/flags  (hlavička X-Api-Key = env FLAGS_API_KEY)
+// { imdb: "tt0281364", season?: 1, episode?: 2, names: ["Film.2001.720p.BluRay.x264-GRP.mkv", …] }
+// → { flags: { "<název>": "👑 🇨🇿" | "🇨🇿🇸🇰" | "" }, cached: N, langs: ["cze","slk"] }
+// Počítá se jen z titulků v cache (databáze /app/data/subindex.json), premium se neptá.
+const FLAGS_API_KEY = process.env.FLAGS_API_KEY || '';
+const LANG_FLAG = { cze: '🇨🇿', slk: '🇸🇰' };
+
+function flagsFor(subs, name) {
+  const play = match.extractTags(name);
+  let crown = false;
+  const langs = new Set();
+  for (const sub of subs) {
+    const r = match.matchLevel([sub.release], play);
+    if (r.level < 1) continue;
+    if (r.level === 2) crown = true;
+    langs.add(sub.lang === 'slk' ? 'slk' : 'cze');
+  }
+  if (!langs.size) return '';
+  const fl = ['cze', 'slk'].filter(l => langs.has(l)).map(l => LANG_FLAG[l]).join('');
+  return crown ? `👑 ${fl}` : fl;
+}
+
+app.post('/api/flags', express.json({ limit: '128kb' }), (req, res) => {
+  if (!FLAGS_API_KEY) return res.status(503).json({ error: 'API vypnuté (chybí FLAGS_API_KEY)' });
+  if (req.get('x-api-key') !== FLAGS_API_KEY) return res.status(401).json({ error: 'Neplatný API klíč' });
+  const b = req.body || {};
+  const imdb = String(b.imdb || '').trim();
+  if (!/^tt\d{5,10}$/.test(imdb)) return res.status(400).json({ error: 'Chybí nebo je neplatné imdb' });
+  const season = b.season != null && b.season !== '' ? Number(b.season) : null;
+  const episode = b.episode != null && b.episode !== '' ? Number(b.episode) : null;
+  if ((season != null) !== (episode != null) || Number.isNaN(season) || Number.isNaN(episode)) {
+    return res.status(400).json({ error: 'season a episode musí být obě, nebo žádné' });
+  }
+  const names = (Array.isArray(b.names) ? b.names : []).slice(0, 300).map(n => String(n || '').slice(0, 400));
+  const subs = subindex.findByImdb(imdb, season, episode);
+  const flags = {};
+  let flagged = 0;
+  for (const n of names) {
+    if (Object.prototype.hasOwnProperty.call(flags, n)) continue;
+    flags[n] = subs.length ? flagsFor(subs, n) : '';
+    if (flags[n]) flagged++;
+  }
+  const langs = ['cze', 'slk'].filter(l => subs.some(x => (x.lang === 'slk' ? 'slk' : 'cze') === l));
+  console.log(`[API flags] ${imdb}${season != null ? ` S${season}E${episode}` : ''}: v cache ${subs.length}, názvů ${names.length}, se značkou ${flagged}`);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ flags, cached: subs.length, langs });
+});
+
 // ── Nastavení uživatele (web po přihlášení) ──────────────────────
 // Ověření = platný šifrovaný config (vydal ho server po přihlášení)
 const accountInfo = new Map(); // jméno → platnost VIP (pro zobrazení na webu)
