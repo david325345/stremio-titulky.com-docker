@@ -17,6 +17,7 @@ const pages = require('./lib/pages');
 const premium = require('./lib/premium');
 const catalog = require('./lib/catalog');
 const settings = require('./lib/settings');
+const subindex = require('./lib/subindex');
 
 // Zdroj titulků: premium.titulky.com (hledání podle IMDb, jen pro VIP) nebo původní www (classic)
 const MODE = process.env.TITULKY_MODE === 'classic' ? 'classic' : 'premium';
@@ -471,6 +472,15 @@ app.get('/:config/subtitles/:type/:id/:extra?.json', ah(async (req, res) => {
     rows = rankRows(rows, playTags, ep);
   }
 
+  // Zapamatovat, ke kterému titulu a ripu titulky patří (pro databázi titulků v cache)
+  for (const c of candidates) {
+    rowInfo.set(String(c.id), {
+      imdb: vid.imdbId, type, season: vid.season ?? null, episode: vid.episode ?? null,
+      title: c.title || name || null, year: c.year || null, release: c.release || c.detail?.versionFor || null,
+      lang: normalizeLang(c.lang), published: c.published === false ? false : true,
+    });
+  }
+
   console.log(`[Addon] ${type} ${id} "${name}" | ${MODE} | profil ${profile} (${profileHow}) | soubor: ${playing ? 'ano' : 'ne'} | výsledků ${rows.length}/${candidates.length}${notice ? ` | upozornění: ${notice}` : ''}`);
 
   r2.addToHistory(config.u, { imdbId: vid.imdbId, type, id, name, poster: meta.poster || null, time: Date.now() });
@@ -556,6 +566,52 @@ app.get('/:config/subtitles/:type/:id/:extra?.json', ah(async (req, res) => {
 // ── Stažení titulku ──────────────────────────────────────────────
 
 const subCache = new finder.BoundedCache(300, 60 * 60 * 1000);
+// ID titulku → titul a rip z posledního hledání (aby šlo při uložení do cache zapsat IMDb, release…)
+const rowInfo = new finder.BoundedCache(20000, 24 * 60 * 60 * 1000);
+
+// Údaje o titulku pro databázi: z hledání, doplněné z detailu (premium) – IMDb, release, jazyk, FPS…
+// Rozbor releasu: zdroj (bluray/webdl/web/dvd…), rodina zdroje (bluray/web/dvd), rozlišení, skupina, kodek
+// → později jde párovat přesný rip (🎯) i jen typ zdroje (⭐)
+function withRipTags(info) {
+  const t = match.extractTags(info.release || '');
+  return { ...info, source: t.source, family: t.family, resolution: t.resolution, group: t.group, codec: t.codec };
+}
+
+async function gatherSubInfo(config, subId, cacheId, ep) {
+  const info = { ...(rowInfo.get(String(subId)) || {}) };
+  if (MODE === 'premium') {
+    try {
+      const d = await getPremiumClient(config).detail(String(subId));
+      const m = d && d.main.id === String(subId) ? d.main : null;
+      if (m) {
+        if (!info.imdb && m.imdb) info.imdb = m.imdb;
+        if (!info.title) info.title = m.title;
+        if (!info.year) info.year = m.year;
+        if (!info.release) info.release = m.release;
+        if (!info.lang) info.lang = m.lang;
+        if (info.published == null) info.published = m.published;
+        info.fps = m.fps;
+        info.videoSize = m.videoSize;
+        info.author = m.author;
+      }
+    } catch { /* jen doplňkové údaje */ }
+  }
+  // díl ze ZIPu s více díly (cacheId 123-S01E02) nebo z názvu titulků
+  const epm = String(cacheId !== subId ? ep : (info.season == null ? info.title || '' : '')).match(/S(\d{1,3})E(\d{1,4})/i);
+  if (epm) { info.season = +epm[1]; info.episode = +epm[2]; }
+  if (!info.type && info.imdb) info.type = info.season != null ? 'series' : 'movie';
+  return withRipTags(info);
+}
+
+async function storeSub(config, subId, cacheId, ep, srt, filename) {
+  const info = await gatherSubInfo(config, subId, cacheId, ep);
+  info.subId = String(subId);
+  info.file = filename;
+  info.cachedAt = Date.now();
+  await r2.putSub(cacheId, srt, filename, info);
+  subindex.set(cacheId, info);
+  console.log(`[Databáze titulků] ${cacheId}: ${info.imdb || 'IMDb ?'}${info.season != null ? ` S${info.season}E${info.episode}` : ''} | ${info.lang || '?'} | ${info.family || 'zdroj ?'}${info.resolution ? ` ${info.resolution}` : ''}${info.group ? ` ${info.group}` : ''} | ${info.release || 'release ?'}`);
+}
 const inflight = new Map();
 
 const ERROR_TEXT = {
@@ -594,6 +650,11 @@ async function loadSubtitle(config, subId, linkFile, ep) {
       const text = conv.toUtf8String(Buffer.from(o.content, 'utf8'));
       const out = { content: conv.toSrt(text, { fps: await fpsFor(subId, linkFile, text, config) }), filename: o.filename };
       subCache.set(k, out);
+      if (!subindex.has(k)) {
+        // starší titulek v cache: údaje z metadat na R2, jinak z hledání
+        const known = o.meta && o.meta.imdb ? o.meta : rowInfo.get(String(subId));
+        if (known) subindex.set(k, withRipTags({ ...known, subId: String(subId), file: o.filename }));
+      }
       return out;
     }
   }
@@ -617,7 +678,7 @@ async function loadSubtitle(config, subId, linkFile, ep) {
   const filename = pick.filename.replace(/\.[^.]+$/, '') + '.srt';
   const out = { content: srt, filename };
   subCache.set(cacheId, out);
-  r2.putSub(cacheId, srt, filename).catch(() => {});
+  storeSub(config, subId, cacheId, ep, srt, filename).catch(e => console.log(`[Databáze titulků] ${cacheId}: ${e.message}`));
   return out;
 }
 
@@ -954,6 +1015,7 @@ app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
 process.on('unhandledRejection', e => console.error('[Chyba] Neošetřený promise:', e && e.message ? e.message : e));
 
 let server;
+subindex.load();
 settings.load().catch(e => console.log(`[Nastavení] Načtení selhalo: ${e.message}`)).finally(() => {
 server = app.listen(PORT, () => {
   console.log(`Titulky.com addon ${VERSION} běží na portu ${PORT} – konfigurace: /configure`);
@@ -966,6 +1028,7 @@ async function shutdown(sig) {
   if (server) server.close();
   try { await r2.flushAllHistory(); } catch { /* nic */ }
   try { await settings.flush(); } catch { /* nic */ }
+  try { subindex.flush(); } catch { /* nic */ }
   process.exit(0);
 }
 process.on('SIGTERM', () => shutdown('SIGTERM'));
