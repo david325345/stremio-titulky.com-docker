@@ -976,11 +976,27 @@ app.get('/:config/admin/clients', (req, res) => {
 });
 
 // ── API pro jiné addony: značky titulků z cache ke streamům ──────
-// POST /api/flags  (hlavička X-Api-Key = env FLAGS_API_KEY)
+// POST /api/flags – bez klíče s omezením počtu dotazů na IP (env FLAGS_RATE_PER_MIN, výchozí 30/min);
+// s klíčem (hlavička X-Api-Key = env FLAGS_API_KEY) bez omezení
 // { imdb: "tt0281364", season?: 1, episode?: 2, names: ["Film.2001.720p.BluRay.x264-GRP.mkv", …] }
 // → { flags: { "<název>": "👑 🇨🇿" | "🇨🇿🇸🇰" | "" }, cached: N, langs: ["cze","slk"] }
 // Počítá se jen z titulků v cache (databáze /app/data/subindex.json), premium se neptá.
 const FLAGS_API_KEY = process.env.FLAGS_API_KEY || '';
+const FLAGS_RATE = Math.max(1, Number(process.env.FLAGS_RATE_PER_MIN) || 30);
+const flagsHits = new Map(); // IP → { start, count }
+
+// true = dotaz povolen; okno 1 minuta na IP
+function flagsRateOk(ip) {
+  const now = Date.now();
+  let h = flagsHits.get(ip);
+  if (!h || now - h.start >= 60000) {
+    h = { start: now, count: 0 };
+    flagsHits.set(ip, h);
+    if (flagsHits.size > 5000) for (const [k, v] of flagsHits) if (now - v.start >= 60000) flagsHits.delete(k);
+  }
+  h.count++;
+  return h.count <= FLAGS_RATE;
+}
 const LANG_FLAG = { cze: '🇨🇿', slk: '🇸🇰' };
 
 function flagsFor(subs, name) {
@@ -999,8 +1015,13 @@ function flagsFor(subs, name) {
 }
 
 app.post('/api/flags', express.json({ limit: '128kb' }), (req, res) => {
-  if (!FLAGS_API_KEY) return res.status(503).json({ error: 'API vypnuté (chybí FLAGS_API_KEY)' });
-  if (req.get('x-api-key') !== FLAGS_API_KEY) return res.status(401).json({ error: 'Neplatný API klíč' });
+  const key = req.get('x-api-key');
+  if (key && FLAGS_API_KEY && key !== FLAGS_API_KEY) return res.status(401).json({ error: 'Neplatný API klíč' });
+  const trusted = !!(key && FLAGS_API_KEY && key === FLAGS_API_KEY);
+  if (!trusted && !flagsRateOk(req.ip)) {
+    res.setHeader('Retry-After', '60');
+    return res.status(429).json({ error: `Příliš mnoho dotazů (bez klíče max ${FLAGS_RATE} za minutu)` });
+  }
   const b = req.body || {};
   const imdb = String(b.imdb || '').trim();
   if (!/^tt\d{5,10}$/.test(imdb)) return res.status(400).json({ error: 'Chybí nebo je neplatné imdb' });
@@ -1019,7 +1040,7 @@ app.post('/api/flags', express.json({ limit: '128kb' }), (req, res) => {
     if (flags[n]) flagged++;
   }
   const langs = ['cze', 'slk'].filter(l => subs.some(x => (x.lang === 'slk' ? 'slk' : 'cze') === l));
-  console.log(`[API flags] ${imdb}${season != null ? ` S${season}E${episode}` : ''}: v cache ${subs.length}, názvů ${names.length}, se značkou ${flagged}`);
+  console.log(`[API flags]${trusted ? '' : ' (bez klíče)'} ${imdb}${season != null ? ` S${season}E${episode}` : ''}: v cache ${subs.length}, názvů ${names.length}, se značkou ${flagged}`);
   res.setHeader('Cache-Control', 'no-store');
   res.json({ flags, cached: subs.length, langs });
 });
