@@ -481,6 +481,8 @@ app.get('/:config/subtitles/:type/:id/:extra?.json', ah(async (req, res) => {
     });
   }
 
+  enrichCached(candidates, ep);
+
   console.log(`[Addon] ${type} ${id} "${name}" | ${MODE} | profil ${profile} (${profileHow}) | soubor: ${playing ? 'ano' : 'ne'} | výsledků ${rows.length}/${candidates.length}${notice ? ` | upozornění: ${notice}` : ''}`);
 
   r2.addToHistory(config.u, { imdbId: vid.imdbId, type, id, name, poster: meta.poster || null, time: Date.now() });
@@ -601,6 +603,47 @@ async function gatherSubInfo(config, subId, cacheId, ep) {
   if (epm) { info.season = +epm[1]; info.episode = +epm[2]; }
   if (!info.type && info.imdb) info.type = info.season != null ? 'series' : 'movie';
   return withRipTags(info);
+}
+
+// Titulky z výsledků hledání, které už jsou v cache, ale chybí v databázi → doplnit z údajů hledání.
+// Lokální databáze hned, metadata na R2 na pozadí po jednom.
+const r2MetaQueue = [];
+let r2MetaRunning = false;
+async function runR2MetaQueue() {
+  if (r2MetaRunning) return;
+  r2MetaRunning = true;
+  while (r2MetaQueue.length) {
+    const { cacheId, info } = r2MetaQueue.shift();
+    await r2.updateSubMeta(cacheId, info);
+    await new Promise(r => setTimeout(r, 300));
+  }
+  r2MetaRunning = false;
+}
+
+function enrichCached(candidates, ep) {
+  let added = 0;
+  let imdb = null;
+  for (const c of candidates) {
+    const id = String(c.id);
+    const cacheId = ep && r2.isCached(`${id}-${ep}`) ? `${id}-${ep}` : (r2.isCached(id) ? id : null);
+    if (!cacheId || subindex.has(cacheId)) continue;
+    const base = rowInfo.get(id);
+    if (!base) continue;
+    // FPS a velikost videa jen když už detail máme v paměti (hlavní titulek skupiny)
+    const d = MODE === 'premium' ? premium.cachedDetail(id) : null;
+    const info = withRipTags({
+      ...base, subId: id,
+      fps: d?.fps ?? c.detail?.fps ?? null, videoSize: d?.videoSize ?? null, author: d?.author ?? c.author ?? null,
+    });
+    subindex.set(cacheId, info);
+    r2MetaQueue.push({ cacheId, info });
+    added++;
+    imdb = info.imdb;
+  }
+  if (added) {
+    console.log(`[Databáze titulků] doplněno ${added} z cache (${imdb})`);
+    runR2MetaQueue().catch(() => {});
+  }
 }
 
 async function storeSub(config, subId, cacheId, ep, srt, filename) {
